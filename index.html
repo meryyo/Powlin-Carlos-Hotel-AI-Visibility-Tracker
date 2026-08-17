@@ -1099,13 +1099,16 @@ async function sendToPabbly(result) {
     "Ejecutado por":      'Carlos - Powlin Sales'
   };
   try {
-    await fetch(PABBLY_WEBHOOK, {
+    const res = await fetch(PABBLY_WEBHOOK, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      mode: 'no-cors'
+      body: JSON.stringify(payload)
     });
-  } catch (e) { console.warn('Pabbly error:', e); }
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      console.warn('Worker error:', res.status, JSON.stringify(errBody));
+    }
+  } catch (e) { console.warn('Worker error:', e); }
 }
 
 function updateProgress() {
