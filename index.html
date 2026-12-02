@@ -106,34 +106,6 @@
     }
     input[type="text"]:focus { border-color: var(--green); }
 
-    /* SELECTORS */
-    .selector-group {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .selector-btn {
-      padding: 8px 18px;
-      border-radius: 20px;
-      border: 2px solid var(--border);
-      background: #fff;
-      font-size: 13px;
-      font-weight: 600;
-      color: var(--muted);
-      cursor: pointer;
-      transition: all 0.15s;
-      font-family: 'Inter', sans-serif;
-    }
-    .selector-btn.active {
-      border-color: var(--green);
-      background: var(--green-light);
-      color: var(--green);
-    }
-    .selector-btn:hover:not(.active) {
-      border-color: #cbd5e0;
-      color: var(--text);
-    }
-
     /* IA CHECKBOXES */
     .ia-grid {
       display: flex;
@@ -696,7 +668,7 @@
         <h3 id="modal-title">AI Response</h3>
         <div class="modal-meta" id="modal-meta"></div>
       </div>
-      <button class="modal-close" onclick="document.getElementById('response-modal').classList.remove('open')">×</button>
+      <button class="modal-close" onclick="hideModal()">×</button>
     </div>
     <div class="modal-body" id="modal-body"></div>
   </div>
@@ -704,8 +676,17 @@
 
 <script>
 // ─── CONFIG ───────────────────────────────────────────────
-const OPENROUTER_API_KEY = localStorage.getItem("openrouter_api_key") || "";
-const PABBLY_WEBHOOK     = "https://powlin-carlos-tracker.corpasmaria.workers.dev/";
+const PABBLY_WEBHOOK = "https://powlin-carlos-tracker.corpasmaria.workers.dev/";
+const EXCERPT_LEN           = 1900; // chars kept from the AI response for display/export
+const DETECTION_SNIPPET_LEN = 2000; // chars of the response sent to the mention-detection call
+const PABBLY_FIELD_LEN      = 500;  // chars kept per text field sent to Pabbly
+const PREVIEW_TRUNCATE_LEN  = 60;   // chars shown in the selected-prompts preview chip
+const EXCERPT_PREVIEW_LEN   = 100;  // chars shown in the results table excerpt column
+const EXECUTED_BY           = 'Carlos - Powlin Sales';
+
+function getApiKey() {
+  return localStorage.getItem('openrouter_api_key') || '';
+}
 
 // Mapa de modelos por IA
 const IA_MODELS = {
@@ -739,6 +720,28 @@ const ALL_PROMPTS = [
   { id: "P20", block: "Refined",    en: "What hotel in {{city}} would you highlight for its location and comfort?",                       es: "¿Qué hotel en {{city}} destacarías por su ubicación y comodidad?" },
 ];
 
+// Umbrales del veredicto final, de menor a mayor score
+const VERDICT_TIERS = [
+  {
+    maxScore: 0, cls: 'red-box',
+    title: (hotelName) => `${hotelName} is invisible to AI`,
+    body: ({ hotelName, city, total, iaCount }) =>
+      `In none of the ${total} tests across ${iaCount} different AI models does ${hotelName} appear as a recommendation. When a traveler asks ChatGPT, Perplexity, Gemini or other AIs about hotels in ${city}, your hotel simply does not exist. Powlin can change that.`
+  },
+  {
+    maxScore: 39, cls: 'red-box',
+    title: (hotelName) => `${hotelName} has very low AI visibility`,
+    body: ({ hotelName, city, score }) =>
+      `It only appears in ${score}% of tests. The vast majority of travelers asking an AI about hotels in ${city} will not find ${hotelName}. There is a clear opportunity for improvement.`
+  },
+  {
+    maxScore: 100, cls: 'green-box',
+    title: (hotelName) => `${hotelName} has AI presence`,
+    body: ({ hotelName, score }) =>
+      `It appears in ${score}% of tests. There is a visibility base, but there are still AI models and prompts where it does not appear. Powlin can consolidate and expand that presence.`
+  }
+];
+
 // ─── STATE ────────────────────────────────────────────────
 let selectedLang     = 'EN';
 let selectedPromptIds = [];
@@ -748,8 +751,9 @@ let completedCalls   = 0;
 let responseStore    = []; // stores full AI responses for modal
 
 // ─── PROMPTS DROPDOWN ─────────────────────────────────────
-function buildPromptsList() {
+function renderPromptsList() {
   const inner = document.getElementById('prompts-list-inner');
+  inner.innerHTML = '';
   let currentBlock = '';
   ALL_PROMPTS.forEach(p => {
     if (p.block !== currentBlock) {
@@ -761,9 +765,11 @@ function buildPromptsList() {
     }
     const item = document.createElement('label');
     item.className = 'prompt-item';
+    const text = selectedLang === 'ES' ? p.es : p.en;
+    const checked = selectedPromptIds.includes(p.id) ? 'checked' : '';
     item.innerHTML = `
-      <input type="checkbox" value="${p.id}" onchange="togglePrompt('${p.id}')"/>
-      <span class="prompt-item-text"><span class="prompt-item-id">${p.id}</span>${p.en}</span>
+      <input type="checkbox" value="${p.id}" ${checked} onchange="togglePrompt('${p.id}')"/>
+      <span class="prompt-item-text"><span class="prompt-item-id">${p.id}</span>${text}</span>
     `;
     inner.appendChild(item);
   });
@@ -805,7 +811,7 @@ function updateSelectedPreview() {
     const div = document.createElement('div');
     div.className = 'prompt-preview';
     const txt = selectedLang === 'ES' ? p.es : p.en;
-    div.innerHTML = `<span><strong>${p.id}</strong> — ${txt.length > 60 ? txt.slice(0,60)+'…' : txt}</span>
+    div.innerHTML = `<span><strong>${p.id}</strong> — ${txt.length > PREVIEW_TRUNCATE_LEN ? txt.slice(0, PREVIEW_TRUNCATE_LEN)+'…' : txt}</span>
       <button class="prompt-preview-remove" onclick="removePrompt('${id}')" type="button">x</button>`;
     preview.appendChild(div);
   });
@@ -855,41 +861,15 @@ function loadSavedKey() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  buildPromptsList();
+  renderPromptsList();
   loadSavedKey();
 });
-
-
 
 function selectLang(chip) {
   selectedLang = chip.dataset.lang;
   document.querySelectorAll('.ia-chip[data-lang]').forEach(c => c.classList.remove('active'));
   chip.classList.add('active');
-  rebuildPromptsList();
-}
-
-function rebuildPromptsList() {
-  const inner = document.getElementById('prompts-list-inner');
-  inner.innerHTML = '';
-  let currentBlock = '';
-  ALL_PROMPTS.forEach(p => {
-    if (p.block !== currentBlock) {
-      currentBlock = p.block;
-      const lbl = document.createElement('div');
-      lbl.className = 'prompt-block-label';
-      lbl.textContent = p.block;
-      inner.appendChild(lbl);
-    }
-    const item = document.createElement('label');
-    item.className = 'prompt-item';
-    const text = selectedLang === 'ES' ? p.es : p.en;
-    const checked = selectedPromptIds.includes(p.id) ? 'checked' : '';
-    item.innerHTML = `
-      <input type="checkbox" value="${p.id}" ${checked} onchange="togglePrompt('${p.id}')"/>
-      <span class="prompt-item-text"><span class="prompt-item-id">${p.id}</span>${text}</span>
-    `;
-    inner.appendChild(item);
-  });
+  renderPromptsList();
   updateSelectedPreview();
 }
 
@@ -913,7 +893,7 @@ async function runTest() {
   const hotelWeb   = document.getElementById('hotel-web').value.trim();
   const ias        = getSelectedIAs();
 
-  const apiKey = localStorage.getItem("openrouter_api_key") || "";
+  const apiKey = getApiKey();
   if (!apiKey) { alert('Enter your OpenRouter API Key in the Connections section.'); return; }
   if (!hotelName || !city)         { alert('Please enter the hotel name and city.'); return; }
   if (ias.length === 0)            { alert('Select at least one AI model.'); return; }
@@ -983,7 +963,7 @@ async function processTask({ prompt, ia, promptText, rowId, hotelName, city, ali
     // 1. Llamada a la IA via OpenRouter
     const aiResponse = await callOpenRouter(IA_MODELS[ia].model, promptText);
     const fullText   = aiResponse || '';
-    result.excerpt   = fullText.slice(0, 1900);
+    result.excerpt   = fullText.slice(0, EXCERPT_LEN);
     result.sources   = extractSources(fullText);
 
     // 2. Detección de mención del hotel
@@ -992,13 +972,12 @@ async function processTask({ prompt, ia, promptText, rowId, hotelName, city, ali
     // 3. Actualizar fila en tabla
     updateRow(rowId, result);
 
-    // 4. Enviar a Pabbly
-    await sendToPabbly(result);
+    // 4. Enviar a Pabbly (no bloqueante: no retrasa el resto de la cola)
+    sendToPabbly(result);
 
   } catch (err) {
     console.error('Error en task:', err);
-    const tr = document.getElementById(rowId);
-    if (tr) tr.querySelector('td:nth-child(4)').innerHTML = '<span class="badge badge-loading">Error</span>';
+    setRowError(rowId);
   }
 
   results.push(result);
@@ -1006,12 +985,18 @@ async function processTask({ prompt, ia, promptText, rowId, hotelName, city, ali
   updateProgress();
 }
 
-async function callOpenRouter(model, prompt) {
-  const key = localStorage.getItem('openrouter_api_key') || OPENROUTER_API_KEY;
+function setRowError(rowId) {
+  const tr = document.getElementById(rowId);
+  if (!tr) return;
+  tr.querySelector('td:nth-child(3)').innerHTML = '<span class="badge badge-red">Error</span>';
+  tr.querySelector('td:nth-child(4)').innerHTML = '—';
+}
+
+async function callOpenRouter(model, prompt, { maxTokens = 800, temperature } = {}) {
   const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: {
-      'Authorization': `Bearer ${key}`,
+      'Authorization': `Bearer ${getApiKey()}`,
       'Content-Type': 'application/json',
       'HTTP-Referer': 'https://powlin.com',
       'X-Title': 'Powlin Hotel AI Tracker'
@@ -1019,7 +1004,8 @@ async function callOpenRouter(model, prompt) {
     body: JSON.stringify({
       model,
       messages: [{ role: 'user', content: prompt }],
-      max_tokens: 800
+      max_tokens: maxTokens,
+      temperature
     })
   });
   const data = await res.json();
@@ -1033,27 +1019,11 @@ Reply ONLY with "YES" if it is mentioned (even partially, with variations or ali
 Do not explain anything else.
 
 TEXT:
-${text.slice(0, 2000)}`;
+${text.slice(0, DETECTION_SNIPPET_LEN)}`;
 
   try {
-    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${localStorage.getItem('openrouter_api_key') || OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://powlin.com',
-        'X-Title': 'Powlin Hotel AI Tracker'
-      },
-      body: JSON.stringify({
-        model: 'openai/gpt-4o-mini',
-        messages: [{ role: 'user', content: detectionPrompt }],
-        max_tokens: 5,
-        temperature: 0
-      })
-    });
-    const data = await res.json();
-    const answer = data.choices?.[0]?.message?.content?.trim().toUpperCase() || 'NO';
-    return answer.includes('YES');
+    const answer = await callOpenRouter('openai/gpt-4o-mini', detectionPrompt, { maxTokens: 5, temperature: 0 });
+    return answer.trim().toUpperCase().includes('YES');
   } catch { return false; }
 }
 
@@ -1075,7 +1045,7 @@ function updateRow(rowId, result) {
   const storeIdx = responseStore.length;
   responseStore.push({ ia: IA_MODELS[result.ia].name, prompt: result.promptText, response: result.excerpt });
   const excerpt = result.excerpt
-    ? `<div class="excerpt">${safeExcerpt.slice(0,100)}…</div>
+    ? `<div class="excerpt">${safeExcerpt.slice(0, EXCERPT_PREVIEW_LEN)}…</div>
        <button class="btn-view" onclick="openModal(${storeIdx})">View full response</button>`
     : '—';
   tr.querySelector('td:nth-child(3)').innerHTML = badge;
@@ -1091,12 +1061,12 @@ async function sendToPabbly(result) {
     "IA":                 IA_MODELS[result.ia].name,
     "Idioma":             result.lang,
     "Prompt ID":          result.prompt.id,
-    "Prompt texto":       result.promptText.slice(0, 500),
+    "Prompt texto":       result.promptText.slice(0, PABBLY_FIELD_LEN),
     "Resultado":          result.appears ? 'APARECE' : 'NO APARECE',
-    "Extracto respuesta": result.excerpt.slice(0, 1900),
-    "Fuentes detectadas": result.sources.slice(0, 500),
+    "Extracto respuesta": result.excerpt.slice(0, EXCERPT_LEN),
+    "Fuentes detectadas": result.sources.slice(0, PABBLY_FIELD_LEN),
     "Fecha test":         new Date().toISOString().split('T')[0],
-    "Ejecutado por":      'Carlos - Powlin Sales'
+    "Ejecutado por":      EXECUTED_BY
   };
   try {
     const res = await fetch(PABBLY_WEBHOOK, {
@@ -1149,37 +1119,28 @@ function showSummary(hotelName, city) {
 
   // Por IA
   const iaSummaryEl = document.getElementById('ia-summary');
-  iaSummaryEl.innerHTML = '';
   const selectedIAs = getSelectedIAs();
-  for (const ia of selectedIAs) {
+  const iaRows = selectedIAs.map(ia => {
     const iaResults   = results.filter(r => r.ia === ia);
     const iaAppears   = iaResults.filter(r => r.appears).length;
     const iaTotal     = iaResults.length;
     const iaPct       = iaTotal > 0 ? Math.round((iaAppears / iaTotal) * 100) : 0;
-    iaSummaryEl.innerHTML += `
+    return `
       <div class="ia-row">
         <div class="ia-name">${IA_MODELS[ia].name}</div>
         <div class="ia-bar-wrap"><div class="ia-bar-fill" style="width:${iaPct}%;background:${iaPct > 0 ? 'var(--green)' : 'var(--red)'}"></div></div>
         <div class="ia-score">${iaAppears}/${iaTotal}</div>
       </div>
     `;
-  }
+  });
+  iaSummaryEl.innerHTML = iaRows.join('');
 
   // Veredicto
+  const tier = VERDICT_TIERS.find(t => score <= t.maxScore);
   const verdictBox = document.getElementById('verdict-box');
-  if (score === 0) {
-    verdictBox.className = 'verdict-box red-box';
-    verdictBox.querySelector('h3').textContent = `${hotelName} is invisible to AI`;
-    verdictBox.querySelector('p').textContent  = `In none of the ${total} tests across ${selectedIAs.length} different AI models does ${hotelName} appear as a recommendation. When a traveler asks ChatGPT, Perplexity, Gemini or other AIs about hotels in ${city}, your hotel simply does not exist. Powlin can change that.`;
-  } else if (score < 40) {
-    verdictBox.className = 'verdict-box red-box';
-    verdictBox.querySelector('h3').textContent = `${hotelName} has very low AI visibility`;
-    verdictBox.querySelector('p').textContent  = `It only appears in ${score}% of tests. The vast majority of travelers asking an AI about hotels in ${city} will not find ${hotelName}. There is a clear opportunity for improvement.`;
-  } else {
-    verdictBox.className = 'verdict-box green-box';
-    verdictBox.querySelector('h3').textContent = `${hotelName} has AI presence`;
-    verdictBox.querySelector('p').textContent  = `It appears in ${score}% of tests. There is a visibility base, but there are still AI models and prompts where it does not appear. Powlin can consolidate and expand that presence.`;
-  }
+  verdictBox.className = `verdict-box ${tier.cls}`;
+  verdictBox.querySelector('h3').textContent = tier.title(hotelName);
+  verdictBox.querySelector('p').textContent  = tier.body({ hotelName, city, score, total, iaCount: selectedIAs.length });
 
   document.getElementById('summary-section').style.display = 'block';
   document.getElementById('summary-section').scrollIntoView({ behavior: 'smooth' });
@@ -1193,10 +1154,12 @@ function openModal(idx) {
   document.getElementById('response-modal').classList.add('open');
 }
 
+function hideModal() {
+  document.getElementById('response-modal').classList.remove('open');
+}
+
 function closeModal(e) {
-  if (e.target === document.getElementById('response-modal')) {
-    document.getElementById('response-modal').classList.remove('open');
-  }
+  if (e.target === document.getElementById('response-modal')) hideModal();
 }
 
 function resetForm() {
